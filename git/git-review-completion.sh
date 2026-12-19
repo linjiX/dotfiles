@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# `cur`, `cword` and `__git_cmd_idx` are set by Git's completion script before
+# `cur`, `words`, `cword` and `__git_cmd_idx` are set by Git's completion script before
 # it calls `_git_review`.
 # shellcheck disable=SC2154
 
@@ -8,8 +8,15 @@
 # `_git_<subcommand>` for custom commands.
 
 _git_review() {
-    # Only the first argument after `review` is completed.
-    ((cword - __git_cmd_idx > 1)) && return
+    local arg_idx=$((cword - __git_cmd_idx))
+
+    # `-c|--commit <commit> [<base>]` takes any commit; other forms take one argument.
+    if ((arg_idx > 1)); then
+        case "${words[__git_cmd_idx + 1]}" in
+        -c | --commit) ((arg_idx <= 3)) && __git_complete_refs ;;
+        esac
+        return
+    fi
 
     case "$cur" in
     -*)

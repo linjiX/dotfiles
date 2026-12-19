@@ -19,14 +19,19 @@ usage() {
     cat <<'EOF'
 Usage:
   git review <branch>
-  git review --restore
+  git review -c|--commit <commit> [<base>]
+  git review -r|--restore
 
 Starts a review by fetching origin, saving the current working tree, and checking
 out a local `review/<branch>` branch that exposes <branch>'s changes since its
 merge base with origin/main as unstaged changes. Running it again during a review
-switches to the new <branch> directly, discarding the current review changes.
+switches to the new target directly, discarding the current review changes.
 
-Run `git review --restore` after reviewing to discard the review changes, delete
+With -c/--commit, reviews the changes of <commit> against <base>, which defaults
+to the (first) parent of <commit>, on a `review/<short-hash>` branch. origin is
+only fetched when <commit> or <base> is not found locally.
+
+Run `git review -r/--restore` after reviewing to discard the review changes, delete
 the review branch, and restore the original branch, staged changes, unstaged
 changes, and untracked files. Ignored files are left in place, unless the reviewed
 branch tracks the same paths.
@@ -110,13 +115,15 @@ restore() {
     echo "Original working tree restored."
 }
 
+# Resolves a revision to a commit hash, or fails.
+resolve_commit() {
+    git rev-parse --verify --quiet "${1}^{commit}"
+}
+
+# Usage: start_review branch <branch>
+#        start_review commit <commit> [<base>]
 start_review() {
-    local remote branch target_branch review_base review_branch
-    remote="$1"
-    branch="$2"
-    target_branch="${remote}/${branch}"
-    review_base="$3"
-    review_branch="${review_prefix}${branch}"
+    local mode="$1" target base review_branch description
 
     check_legacy_session
     local current_branch=""
@@ -130,21 +137,38 @@ start_review() {
             "'git stash apply --index ${backup_ref}', then run 'git update-ref -d ${backup_ref}'"
     fi
 
-    git check-ref-format --branch "$review_branch" >/dev/null ||
-        die "invalid branch name: ${review_branch}"
+    # Resolve the new target and base before touching the working tree, so a bad name never
+    # discards the review in progress.
+    if [[ "$mode" == branch ]]; then
+        local target_branch="${remote}/${2}"
+        review_branch="${review_prefix}${2}"
+        git check-ref-format --branch "$review_branch" >/dev/null ||
+            die "invalid branch name: ${review_branch}"
+        git fetch "$remote"
+        target="$(resolve_commit "$target_branch")" || die "unknown branch: ${target_branch}"
+        base="$(git merge-base "$base_branch" "$target" 2>/dev/null)" ||
+            die "could not find a merge base between ${target_branch} and ${base_branch}"
+        description="${target_branch} on ${review_branch}, against the merge base with ${base_branch}"
+    else
+        local commit="$2" base_rev="${3:-}"
+        if ! resolve_commit "$commit" >/dev/null ||
+            { [[ -n "$base_rev" ]] && ! resolve_commit "$base_rev" >/dev/null; }; then
+            git fetch "$remote"
+        fi
+        target="$(resolve_commit "$commit")" || die "unknown commit: ${commit}"
+        if [[ -n "$base_rev" ]]; then
+            base="$(resolve_commit "$base_rev")" || die "unknown commit: ${base_rev}"
+        else
+            base="$(resolve_commit "${target}^1")" || die "commit ${commit} has no parent"
+        fi
+        review_branch="${review_prefix}$(git rev-parse --short "$target")"
+        description="${commit} on ${review_branch}, against $(git rev-parse --short "$base")"
+    fi
 
     if [[ "$review_branch" != "$current_branch" ]] &&
         git show-ref --verify --quiet "refs/heads/${review_branch}"; then
         die "branch ${review_branch} already exists"
     fi
-
-    git fetch "$remote"
-
-    # Resolve the new target before touching the working tree, so a bad branch name never
-    # discards the review in progress.
-    local merge_base
-    merge_base="$(git merge-base "$review_base" "$target_branch" 2>/dev/null)" ||
-        die "could not find a merge base between ${target_branch} and ${review_base}"
 
     if [[ -n "$current_branch" ]]; then
         # Switching reviews: keep the saved session for `--restore`, and only discard the
@@ -152,9 +176,9 @@ start_review() {
         # first, for the same reason as below.
         if [[ "$review_branch" == "$current_branch" ]]; then
             git reset --hard
-            git reset --hard "$target_branch"
+            git reset --hard "$target"
         else
-            git branch --no-track "$review_branch" "$target_branch"
+            git branch --no-track "$review_branch" "$target"
             git reset --hard
             git switch "$review_branch"
             git branch -D "$current_branch" >/dev/null
@@ -163,7 +187,7 @@ start_review() {
         # Create the review branch before touching the working tree: `git switch --create` updates
         # the files before it creates the branch, so a ref error (e.g. a local `review` branch
         # blocks `review/<branch>`) would fail halfway, after the working tree was saved.
-        git branch --no-track "$review_branch" "$target_branch"
+        git branch --no-track "$review_branch" "$target"
 
         local stash_before stash_after original_branch
         stash_before="$(git rev-parse --verify --quiet refs/stash || true)"
@@ -205,10 +229,9 @@ start_review() {
         fi
     fi
 
-    git reset --mixed --intent-to-add "$merge_base"
+    git reset --mixed --intent-to-add "$base"
 
-    echo "Review ready: ${target_branch} on ${review_branch}, against the merge base with" \
-        "${review_base}"
+    echo "Review ready: ${description}"
     echo "Use 'git diff' or open the repository in your editor."
     echo "When finished, run: git review --restore"
 }
@@ -216,7 +239,7 @@ start_review() {
 # Git's own commands print their options for these flags; shell completion
 # (`__gitcomp_builtin`) and Vim Fugitive's `:Git` completion both rely on them.
 if [[ "${1:-}" == --git-completion-helper || "${1:-}" == --git-completion-helper-all ]]; then
-    echo "--restore"
+    echo "--restore --commit"
     exit 0
 fi
 
@@ -227,9 +250,17 @@ case "${1:-}" in
     [[ $# -eq 1 ]] || die "-h does not accept additional arguments"
     usage
     ;;
---restore)
-    [[ $# -eq 1 ]] || die "--restore does not accept additional arguments"
+-r | --restore)
+    [[ $# -eq 1 ]] || die "$1 does not accept additional arguments"
     restore
+    ;;
+-c | --commit)
+    [[ $# -eq 2 || $# -eq 3 ]] || die "usage: git review $1 <commit> [<base>]"
+    start_review commit "${@:2}"
+    ;;
+-*)
+    usage >&2
+    exit 1
     ;;
 *)
     [[ $# -eq 1 ]] || {
@@ -237,6 +268,6 @@ case "${1:-}" in
         exit 1
     }
 
-    start_review "$remote" "${1#"${remote}"/}" "$base_branch"
+    start_review branch "${1#"${remote}"/}"
     ;;
 esac
