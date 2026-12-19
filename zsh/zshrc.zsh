@@ -171,17 +171,24 @@ export FZF_CTRL_T_COMMAND="($_FZF_GIT_COMMAND || $_FZF_RG_COMMAND) 2> /dev/null"
 # MASON
 # export PATH="$HOME/.local/share/nvim/mason/bin:$PATH"
 
+# Whether $1 exists in $PWD or its parents, with its path in $REPLY
+_has_upward_file() {
+    local dir=$PWD
+    while true; do
+        REPLY=${dir%/}/$1
+        [[ -f $REPLY || -L $REPLY ]] && return 0
+        [[ $dir == / ]] && REPLY= && return 1
+        dir=${dir:h}
+    done
+}
+
 # PYENV
 export PYENV_ROOT="$HOME/.pyenv"
 [[ -d $PYENV_ROOT/bin ]] && export PATH="$PYENV_ROOT/bin:$PATH"
 
 _pyenv_has_local_version() {
-    local dir=$PWD
-    while true; do
-        [[ -f "$dir/.python-version" || -L "$dir/.python-version" ]] && return 0
-        [[ $dir == / ]] && return 1
-        dir=${dir:h}
-    done
+    local REPLY
+    _has_upward_file .python-version
 }
 
 if _pyenv_has_local_version; then
@@ -256,6 +263,67 @@ _nvm_lazy_completion() {
 }
 
 compdef _nvm_lazy_completion nvm
+
+# nvm's "load-nvmrc" recipe, but loading nvm only once a ".nvmrc" is found, and
+# acting only when the content of the ".nvmrc" in effect changes
+_nvm_auto_use() {
+    ((ZSH_SUBSHELL || $+compstate)) && return
+    [[ -r /opt/homebrew/opt/nvm/nvm.sh ]] || return
+
+    local startup=$1 nvmrc_path nvmrc_content REPLY
+    if _has_upward_file .nvmrc; then
+        nvmrc_path=$REPLY
+        [[ -r $nvmrc_path ]] && read -r -d '' nvmrc_content <"$nvmrc_path"
+    fi
+    [[ $nvmrc_content == "${_NVM_NVMRC_CONTENT-}" ]] && return
+    typeset -g _NVM_NVMRC_CONTENT=$nvmrc_content
+    # In a widget (e.g. fzf's Alt-C), let output go above the line being edited
+    zle && zle -I
+    # Drop a message pending for the previous ".nvmrc"
+    add-zle-hook-widget -d line-init _nvm_print_deferred
+    _load_nvm
+
+    local -a nvm_use=(nvm use ${startup:+--silent})
+    local default_version
+    default_version="$(nvm version default)"
+
+    if [[ -z $nvmrc_content ]]; then
+        # Left a project
+        [[ "$(nvm version)" != "$default_version" ]] && $nvm_use default
+        return
+    fi
+
+    local nvmrc_version node_version
+    if ! nvmrc_version="$(nvm_process_nvmrc "$nvmrc_path" 2>&1)"; then
+        _nvm_defer_print "nvm: $nvmrc_version"
+        return
+    fi
+    node_version="$(nvm version "$nvmrc_version")"
+    if [[ $node_version != N/A ]]; then
+        # An explicit version keeps nvm from logging the ".nvmrc" path
+        [[ $node_version != "$(nvm version)" ]] && $nvm_use "$node_version"
+        return
+    fi
+
+    [[ "$(nvm version)" != "$default_version" ]] && nvm use --silent default
+    _nvm_defer_print "nvm: .nvmrc version <$nvmrc_version> is not installed, using $default_version"
+}
+
+# Print at the next prompt, as output at startup would disturb the instant prompt
+_nvm_defer_print() {
+    typeset -g _NVM_DEFERRED_MSG=$1
+    add-zle-hook-widget line-init _nvm_print_deferred
+}
+
+_nvm_print_deferred() {
+    add-zle-hook-widget -d line-init _nvm_print_deferred
+    zle -I
+    print -u2 -r -- $'\e[33m'"$_NVM_DEFERRED_MSG"$'\e[0m'
+}
+
+autoload -Uz add-zsh-hook add-zle-hook-widget
+add-zsh-hook chpwd _nvm_auto_use
+_nvm_auto_use --startup
 
 # GIT REVIEW
 source "$DOTFILES/git/git-review-completion.sh"
