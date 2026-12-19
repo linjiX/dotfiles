@@ -5,11 +5,10 @@ set -euo pipefail
 remote="origin"
 base_branch="${remote}/main"
 
-# Review state lives in refs, so `git for-each-ref refs/review` shows all of it:
-# - the current branch `review/<branch>` marks the review and shows it in shell prompts
-# - `refs/review/original` points at the original branch (symbolic) or commit (detached HEAD)
-# - `refs/review/backup` holds the saved working tree; it is kept out of the stash list, so a
-#   manual `git stash pop` or `git stash drop` can never consume it
+# Review state, all in refs (`git for-each-ref refs/review`):
+# - branch `review/<name>`: the review itself, also shown in shell prompts
+# - `refs/review/original`: the original branch (symbolic) or commit
+# - `refs/review/backup`: the saved working tree, kept out of reach of `git stash pop/drop`
 review_prefix="review/"
 original_ref="refs/review/original"
 backup_ref="refs/review/backup"
@@ -22,19 +21,15 @@ Usage:
   git review -c|--commit <commit> [<base>]
   git review -r|--restore
 
-Starts a review by fetching origin, saving the current working tree, and checking
-out a local `review/<branch>` branch that exposes <branch>'s changes since its
-merge base with origin/main as unstaged changes. Running it again during a review
-switches to the new target directly, discarding the current review changes.
+Saves the working tree and shows the changes of origin/<branch> since its merge
+base with origin/main as unstaged changes, on a `review/<branch>` branch.
 
-With -c/--commit, reviews the changes of <commit> against <base>, which defaults
-to the (first) parent of <commit>, on a `review/<short-hash>` branch. origin is
-only fetched when <commit> or <base> is not found locally.
+-c, --commit   review <commit> against <base> (default: its parent), on a
+               `review/<short-hash>` branch
+-r, --restore  discard the review and restore the original branch and working
+               tree (ignored files are left in place)
 
-Run `git review -r/--restore` after reviewing to discard the review changes, delete
-the review branch, and restore the original branch, staged changes, unstaged
-changes, and untracked files. Ignored files are left in place, unless the reviewed
-branch tracks the same paths.
+Running a new review during a review switches to it directly.
 EOF
 }
 
@@ -47,7 +42,7 @@ ensure_repository() {
     git rev-parse --show-toplevel >/dev/null || exit 1
 }
 
-# Sessions of older versions were stored in git config, with the backup in the stash list.
+# Older versions stored the session in git config.
 check_legacy_session() {
     git config --local --get "$legacy_session_key" >/dev/null 2>&1 || return 0
     die "found a review session of an older git-review in '${legacy_session_key}'; check" \
@@ -60,7 +55,7 @@ session_active() {
         git symbolic-ref --quiet "$original_ref" >/dev/null
 }
 
-# Prints the current review branch, or fails when HEAD is not on one.
+# Prints the current review branch; fails when HEAD is not on one.
 current_review_branch() {
     local branch
     branch="$(git symbolic-ref --quiet --short HEAD)" || return 1
@@ -68,7 +63,7 @@ current_review_branch() {
     printf '%s' "$branch"
 }
 
-# `--no-deref` matters: without it, deleting the symbolic ref would delete the original branch.
+# Without `--no-deref`, this would delete the original branch.
 clear_session() {
     git update-ref --no-deref -d "$original_ref"
 }
@@ -81,7 +76,7 @@ restore() {
     review_branch="$(current_review_branch)" ||
         die "HEAD is not on a '${review_prefix}*' branch; switch back to the review branch first"
 
-    # Verify everything needed for recovery before discarding the review state.
+    # Check the original exists before discarding anything.
     if original_branch="$(git symbolic-ref --quiet --short "$original_ref")"; then
         git show-ref --verify --quiet "refs/heads/${original_branch}" ||
             die "original branch no longer exists: ${original_branch}"
@@ -91,8 +86,7 @@ restore() {
             die "original commit is no longer available"
     fi
 
-    # Review state is deliberately dirty after reset. Discard its tracked
-    # changes, but leave untracked files alone.
+    # Discard the review changes, but keep untracked files.
     git reset --hard
 
     if [[ -n "$original_branch" ]]; then
@@ -137,8 +131,7 @@ start_review() {
             "'git stash apply --index ${backup_ref}', then run 'git update-ref -d ${backup_ref}'"
     fi
 
-    # Resolve the new target and base before touching the working tree, so a bad name never
-    # discards the review in progress.
+    # Resolve everything first, so a bad name never discards the current review.
     if [[ "$mode" == branch ]]; then
         local target_branch="${remote}/${2}"
         review_branch="${review_prefix}${2}"
@@ -171,9 +164,7 @@ start_review() {
     fi
 
     if [[ -n "$current_branch" ]]; then
-        # Switching reviews: keep the saved session for `--restore`, and only discard the
-        # tracked changes of the current review, like `restore` does. Create the new branch
-        # first, for the same reason as below.
+        # Switching reviews: keep the session, discard only the current review changes.
         if [[ "$review_branch" == "$current_branch" ]]; then
             git reset --hard
             git reset --hard "$target"
@@ -184,16 +175,13 @@ start_review() {
             git branch -D "$current_branch" >/dev/null
         fi
     else
-        # Create the review branch before touching the working tree: `git switch --create` updates
-        # the files before it creates the branch, so a ref error (e.g. a local `review` branch
-        # blocks `review/<branch>`) would fail halfway, after the working tree was saved.
+        # Create the branch before saving the working tree, so a ref error (e.g. a local `review`
+        # branch) fails early; `git switch --create` would fail halfway.
         git branch --no-track "$review_branch" "$target"
 
         local stash_before stash_after original_branch
         stash_before="$(git rev-parse --verify --quiet refs/stash || true)"
-        # Some callers (e.g. Vim Fugitive Async Call) enable literal pathspecs, which prevents
-        # stash from removing files. Add "--no-literal-pathspecs" to override that mode for this
-        # operation.
+        # Literal pathspecs (set by e.g. Vim Fugitive) stop stash from removing files.
         git --no-literal-pathspecs stash push --include-untracked --message \
             "git-review: automatic backup" >/dev/null || {
             git branch -D "$review_branch" >/dev/null
@@ -201,7 +189,7 @@ start_review() {
         }
         stash_after="$(git rev-parse --verify --quiet refs/stash || true)"
         if [[ "$stash_after" != "$stash_before" ]]; then
-            # Move the new stash entry out of the stash list into its own ref.
+            # Move the entry out of the stash list.
             git update-ref "$backup_ref" "$stash_after"
             git stash drop --quiet "stash@{0}"
         fi
@@ -212,9 +200,8 @@ start_review() {
             git update-ref "$original_ref" HEAD
         fi
 
-        # Without the review branch checked out, neither `--restore` nor a new review could pick
-        # up the session, so undo it. The working tree is clean here, and a failed switch to an
-        # existing branch leaves it untouched.
+        # A session without its review branch is unusable, so undo it. The working tree is
+        # still clean here.
         if ! git switch "$review_branch"; then
             clear_session
             git branch -D "$review_branch" >/dev/null
@@ -236,8 +223,7 @@ start_review() {
     echo "When finished, run: git review --restore"
 }
 
-# Git's own commands print their options for these flags; shell completion
-# (`__gitcomp_builtin`) and Vim Fugitive's `:Git` completion both rely on them.
+# Option list for shell and Vim Fugitive completion, like Git's own commands.
 if [[ "${1:-}" == --git-completion-helper || "${1:-}" == --git-completion-helper-all ]]; then
     echo "--restore --commit"
     exit 0
