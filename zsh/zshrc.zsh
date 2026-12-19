@@ -153,6 +153,7 @@ export MANPAGER='nvim +Man!'
 
 # HOMEBREW
 eval "$(/opt/homebrew/bin/brew shellenv)"
+export HOMEBREW_NO_ASK=1 # skip the confirmation prompt of `brew upgrade`
 
 # CUSTOMIZE
 export PATH="$DOTFILES/bin:$PATH"

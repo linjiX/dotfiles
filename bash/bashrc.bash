@@ -27,6 +27,7 @@ _UNAME=$(uname)
 ##################################################################################################
 if [ "$_UNAME" == Darwin ]; then
     export HOMEBREW_BOTTLE_DOMAIN=https://mirrors.ustc.edu.cn/homebrew-bottles
+    export HOMEBREW_NO_ASK=1 # skip the confirmation prompt of `brew upgrade`
 fi
 
 # Homebrew
